@@ -4,7 +4,7 @@ All line numbers are 1-based and inclusive.
 """
 import os
 from core import (
-    read_lines, write_file, 
+    check_sha256, content_sha256, read_lines, write_file,
     detect_line_ending, normalize_content, validate_range
 )
 
@@ -104,6 +104,61 @@ def _maybe_backup(filepath):
         return None  # backup failure should never block editing
 
 
+def _snapshot(filepath, expect_sha256):
+    lines = read_lines(filepath)
+    check_sha256(filepath, content_sha256(lines), expect_sha256)
+    return lines
+
+
+def _commit_edits(plans):
+    """Apply plans after preflight and undo completed writes if a later write fails."""
+    import verify
+
+    backups = {}
+    written = []
+    try:
+        for filepath, before, _ in plans:
+            if _auto_backup:
+                backups[filepath] = verify.backup(
+                    filepath, expect_sha256=content_sha256(before), prune=False,
+                )
+        for filepath, before, after in plans:
+            write_file(filepath, after, expect_sha256=content_sha256(before))
+            written.append((filepath, before, after))
+    except Exception as error:
+        failures = []
+        for filepath, before, after in reversed(written):
+            try:
+                write_file(filepath, before, expect_sha256=content_sha256(after))
+            except Exception as rollback_error:
+                retained = f" (backup: {backups[filepath]})" if filepath in backups else ""
+                failures.append(f"restore {filepath}: {rollback_error}{retained}")
+                backups.pop(filepath, None)
+        for backup_path in backups.values():
+            try:
+                verify.discard_backup(backup_path)
+            except OSError as cleanup_error:
+                failures.append(f"remove {backup_path}: {cleanup_error}")
+        if failures:
+            raise RuntimeError(
+                f"Edit failed: {error}. Rollback incomplete: {'; '.join(failures)}"
+            ) from error
+        raise
+    for filepath in backups:
+        verify.prune_backups(filepath)
+
+
+def save_content(filepath, content):
+    """Write a whole file, keeping the original bytes when overwriting."""
+    try:
+        with open(filepath, "rb") as source:
+            original = source.read()
+    except FileNotFoundError:
+        write_file(filepath, content)
+    else:
+        _commit_edits([(filepath, original, content)])
+
+
 def show(filepath, start, end):
     """Show lines with line numbers (for preview before editing)."""
     lines = read_lines(filepath)
@@ -124,14 +179,14 @@ def show(filepath, start, end):
         "start": start,
         "end": end,
         "total": total,
+        "sha256": content_sha256(lines),
         "content": "\n".join(output)
     }
 
 
-def replace(filepath, start, end, content):
+def replace(filepath, start, end, content, *, expect_sha256=None):
     """Replace lines start..end with new content."""
-    _maybe_backup(filepath)
-    lines = read_lines(filepath)
+    lines = _snapshot(filepath, expect_sha256)
     validate_range(start, end, len(lines), "replace")
 
     le = detect_line_ending(lines)
@@ -146,10 +201,9 @@ def replace(filepath, start, end, content):
     new_lines = new_content.splitlines(True) if new_content else []
     old_lines = lines[start - 1:end]
     result = lines[:start - 1] + new_lines + lines[end:]
-    write_file(filepath, result)
-
     # Check for common AI editing mistakes
     warnings = _check_replace_warnings(old_lines, new_lines, result, start, end)
+    _commit_edits([(filepath, lines, result)])
 
     ret = {
         "status": "ok",
@@ -163,10 +217,10 @@ def replace(filepath, start, end, content):
     return ret
 
 
-def insert(filepath, after_line, content):
+def insert(filepath, after_line, content, *, expect_sha256=None):
     """Insert content after specified line (0 = prepend to file)."""
-    _maybe_backup(filepath)
-    lines = read_lines(filepath)
+    before = _snapshot(filepath, expect_sha256)
+    lines = before.copy()
     
     if after_line < 0 or after_line > len(lines):
         raise ValueError(f"insert: line ({after_line}) out of range (0..{len(lines)})")
@@ -184,7 +238,7 @@ def insert(filepath, after_line, content):
     
     new_lines = new_content.splitlines(True) if new_content else []
     result = lines[:after_line] + new_lines + lines[after_line:]
-    write_file(filepath, result)
+    _commit_edits([(filepath, before, result)])
     
     return {
         "status": "ok",
@@ -195,14 +249,13 @@ def insert(filepath, after_line, content):
     }
 
 
-def delete(filepath, start, end):
+def delete(filepath, start, end, *, expect_sha256=None):
     """Delete lines start..end."""
-    _maybe_backup(filepath)
-    lines = read_lines(filepath)
+    lines = _snapshot(filepath, expect_sha256)
     validate_range(start, end, len(lines), "delete")
     
     result = lines[:start - 1] + lines[end:]
-    write_file(filepath, result)
+    _commit_edits([(filepath, lines, result)])
     
     return {
         "status": "ok",
@@ -254,11 +307,11 @@ def _check_overlapping_edits(sorted_edits, filename=""):
 
 def batch(spec):
     """
-    Execute multiple edits atomically.
+    Validate all edits before writing. Roll back completed writes on failure.
     Edits are auto-sorted back-to-front to prevent line number shifts.
     
     JSON format:
-        {"file": "...", "edits": [...]}
+        {"file": "...", "expect_sha256": "...", "edits": [...]}
         or {"files": [{"file": "...", "edits": [...]}, ...]}
     
     Edit actions:
@@ -269,13 +322,21 @@ def batch(spec):
     file_specs = spec.get("files", [spec])
     results = []
     all_warnings = []
+    plans = []
+    seen = set()
 
     for file_spec in file_specs:
-        filepath = file_spec["file"]
+        filepath = os.path.abspath(file_spec["file"])
         edits = file_spec["edits"]
 
-        _maybe_backup(filepath)
-        lines = read_lines(filepath)
+        key = os.path.normcase(os.path.realpath(filepath))
+        if key in seen:
+            raise ValueError(f"batch: duplicate target {filepath}; combine edits in one entry")
+        seen.add(key)
+
+        before = _snapshot(filepath, file_spec.get("expect_sha256"))
+        lines = before.copy()
+        total = len(before)
         le = detect_line_ending(lines)
 
         # Sort edits from bottom to top (prevents line number shifting)
@@ -293,7 +354,7 @@ def batch(spec):
 
             if action == "replace-lines":
                 s, e = edit["start"], edit["end"]
-                validate_range(s, e, len(lines), "batch/replace")
+                validate_range(s, e, total, "batch/replace")
                 new_content = normalize_content(edit.get("content", ""), le)
                 if new_content and not new_content.endswith(("\
 ", "\\r\
@@ -309,7 +370,7 @@ def batch(spec):
 
             elif action == "insert-after":
                 ln = edit["line"]
-                if ln < 0 or ln > len(lines):
+                if ln < 0 or ln > total:
                     raise ValueError(f"batch/insert: line ({ln}) out of range")
                 new_content = normalize_content(edit.get("content", ""), le)
                 if new_content and not new_content.endswith(("\
@@ -325,19 +386,20 @@ def batch(spec):
 
             elif action == "delete-lines":
                 s, e = edit["start"], edit["end"]
-                validate_range(s, e, len(lines), "batch/delete")
+                validate_range(s, e, total, "batch/delete")
                 lines = lines[:s - 1] + lines[e:]
 
             else:
                 raise ValueError(f"Unknown action: {action}")
 
-        write_file(filepath, lines)
+        plans.append((filepath, before, lines))
         results.append({
             "file": os.path.abspath(filepath),
             "edits": len(edits),
             "total": len(lines)
         })
 
+    _commit_edits(plans)
     ret = {
         "status": "ok",
         "files": len(results),

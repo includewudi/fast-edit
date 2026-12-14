@@ -42,11 +42,7 @@ pip install basedpyright
 ## 本地开发约定
 
 - **不需要安装**：直接运行 `python3 fast_edit.py`。
-- CLI 推荐封装函数：
-
-```bash
-fe() { python3 "/path/to/fast-edit/fast_edit.py" "$@"; }
-```
+- 日常使用新版 Rust `fe`。验证 Python 实现时直接调用脚本。
 
 ## 测试
 
@@ -100,3 +96,10 @@ mkdir -p $TEST_DIR
 3. README 与 `skill.md` 中的命令列表保持一致
 4. 确认 `fast_edit.py help` 输出无误
 
+
+## OpenCode 回归
+
+Python 仓库执行 `python3 -B -m unittest discover -s tests`。
+Rust 仓库执行 `cargo test --locked` 和 `python3 tests/opencode_cli.py target/release/fe`（先构建 release）。
+读取模块以 Python 仓库的 opencode_storage.py 为源。同步到 Rust 仓库 src/opencode_storage.py 后重新构建。
+用绝对路径设置 FE_TEST_BIN，再从 Python 仓库运行 `python3 -B -m unittest discover -s tests -p test_opencode_storage.py` 复测另一入口。

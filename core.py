@@ -2,10 +2,9 @@
 Core file I/O utilities for fast-edit.
 Provides atomic file operations with cross-platform support.
 """
-import sys
+import hashlib
 import os
 import tempfile
-import shutil
 
 
 def read_lines(filepath):
@@ -15,10 +14,34 @@ def read_lines(filepath):
         return f.readlines()
 
 
-def write_file(filepath, content):
+def content_sha256(content):
+    if not isinstance(content, bytes):
+        if not isinstance(content, str):
+            content = "".join(content)
+        content = content.encode("utf-8")
+    return hashlib.sha256(content).hexdigest()
+
+
+def check_sha256(filepath, actual, expected):
+    if expected is None:
+        return
+    if not isinstance(expected, str) or len(expected) != 64 or any(
+        ch not in "0123456789abcdefABCDEF" for ch in expected
+    ):
+        raise ValueError("Expected SHA-256 must be a 64-digit hexadecimal string")
+    if actual != expected.lower():
+        raise ValueError(f"SHA-256 mismatch for {filepath}: file changed, run show again")
+
+
+def file_sha256(filepath):
+    with open(filepath, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def write_file(filepath, content, *, expect_sha256=None):
     """
     Atomic write: write to temp file, then rename.
-    Supports both string content and list of lines.
+    Supports bytes, text, and lists of text lines.
     """
     abs_path = os.path.abspath(filepath)
     dir_path = os.path.dirname(abs_path) or "."
@@ -29,22 +52,24 @@ def write_file(filepath, content):
     # Write to temp file first
     fd, tmp_path = tempfile.mkstemp(dir=dir_path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            if isinstance(content, list):
-                f.writelines(content)
-            else:
+        if isinstance(content, bytes):
+            with os.fdopen(fd, "wb") as f:
                 f.write(content)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                if isinstance(content, list):
+                    f.writelines(content)
+                else:
+                    f.write(content)
         
         # Preserve original file permissions if exists
         if os.path.exists(abs_path):
             os.chmod(tmp_path, os.stat(abs_path).st_mode)
         
-        # Windows requires removing target first
-        if sys.platform == "win32" and os.path.exists(abs_path):
-            os.remove(abs_path)
-        
-        # Atomic rename
-        shutil.move(tmp_path, abs_path)
+        # Recheck after preparing the sibling temp file, just before replacement.
+        if expect_sha256 is not None:
+            check_sha256(abs_path, file_sha256(abs_path), expect_sha256)
+        os.replace(tmp_path, abs_path)
     except Exception:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)

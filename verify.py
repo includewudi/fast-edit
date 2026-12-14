@@ -8,13 +8,11 @@ Verify and restore operations for fast-edit.
 Backup storage: ~/.fast-edit-backups/<md5(abspath)>/<timestamp>
 """
 import os
-import sys
 import hashlib
 import shutil
-import time
 import difflib
 from datetime import datetime
-from core import read_lines
+from core import check_sha256, file_sha256
 
 BACKUP_DIR = os.path.expanduser("~/.fast-edit-backups")
 MAX_BACKUPS_PER_FILE = 10
@@ -44,7 +42,7 @@ def _latest_backup(filepath):
     return None, None
 
 
-def backup(filepath, max_backups=MAX_BACKUPS_PER_FILE):
+def backup(filepath, max_backups=MAX_BACKUPS_PER_FILE, *, expect_sha256=None, prune=True):
     """
     Create a timestamped backup of the file.
     Returns backup path.
@@ -58,36 +56,45 @@ def backup(filepath, max_backups=MAX_BACKUPS_PER_FILE):
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_path = os.path.join(bdir, ts)
-    shutil.copy2(abs_path, backup_path)
+    try:
+        shutil.copy2(abs_path, backup_path)
+        if expect_sha256 is not None:
+            check_sha256(abs_path, file_sha256(backup_path), expect_sha256)
+        with open(backup_path + ".meta", "w") as f:
+            f.write(abs_path)
+    except Exception:
+        discard_backup(backup_path)
+        raise
 
-    # Write a metadata sidecar so we know the original path
-    meta_path = backup_path + ".meta"
-    with open(meta_path, "w") as f:
-        f.write(abs_path)
-
-    # Prune old backups
-    _cleanup_old_backups(filepath)
+    if prune:
+        prune_backups(filepath, max_backups)
 
     return backup_path
 
 
-def _cleanup_old_backups(filepath):
+def discard_backup(backup_path):
+    """Remove the snapshot and its sidecar after an unsuccessful edit."""
+    for path in (backup_path, backup_path + ".meta"):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def prune_backups(filepath, max_backups=MAX_BACKUPS_PER_FILE):
     """Remove old backups, keeping only the most recent MAX_BACKUPS_PER_FILE."""
     bdir = _backup_dir(filepath)
-    if not os.path.isdir(bdir):
+    try:
+        entries = sorted(
+            [e for e in os.listdir(bdir) if not e.endswith('.meta')],
+            reverse=True
+        )
+    except OSError:
         return
-    entries = sorted(
-        [e for e in os.listdir(bdir) if not e.endswith('.meta')],
-        reverse=True
-    )
     # Keep the newest MAX_BACKUPS_PER_FILE, delete the rest
-    for old_entry in entries[MAX_BACKUPS_PER_FILE:]:
-        old_path = os.path.join(bdir, old_entry)
-        meta_path = old_path + '.meta'
+    for old_entry in entries[max_backups:]:
         try:
-            os.remove(old_path)
-            if os.path.exists(meta_path):
-                os.remove(meta_path)
+            discard_backup(os.path.join(bdir, old_entry))
         except OSError:
             pass  # best-effort cleanup
 
@@ -216,15 +223,19 @@ def restore(filepath):
     shutil.copy2(backup_path, abs_path)
 
     # Read restored content for line count
-    with open(abs_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            lines = len(f.readlines())
+    except UnicodeDecodeError:
+        with open(abs_path, "rb") as f:
+            lines = len(f.read().splitlines())
 
     return {
         "status": "ok",
         "file": abs_path,
         "restored_from": backup_path,
         "backup_time": backup_ts,
-        "lines": len(lines)
+        "lines": lines
     }
 
 

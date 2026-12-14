@@ -4,16 +4,16 @@ fast_edit — AI file editing tool with line-number addressing.
 
 Commands:
     show FILE START END              Show lines with line numbers
-    replace FILE START END CONTENT   Replace line range
-    insert FILE LINE CONTENT         Insert after line (0=prepend)
-    delete FILE START END            Delete line range
+    replace FILE START END CONTENT [--expect-sha256 SHA256]
+    insert FILE LINE CONTENT [--expect-sha256 SHA256]
+    delete FILE START END [--expect-sha256 SHA256]
     batch [--stdin] [SPEC]           Batch edit from JSON
     paste FILE [--stdin] [--extract] [--base64]  Save from clipboard/stdin
     write [--stdin] [SPEC]           Batch write files from JSON
     generate [--stdin] [SCRIPT] [-o FILE] [--timeout N] [--interpreter CMD]
                                      Execute code → write output to file(s)
     check FILE [--checker NAME]      Type check Python file
-    save-pasted FILE [--min-lines N] [--msg-id ID] [--extract] [--nth N]
+    save-pasted [FILE | --list] [--session ID] [--min-lines N] [--msg-id ID] [--extract | --raw] [--nth N]
     verify FILE [--context N]          Compare file with backup
     restore FILE                       Restore file from backup
     backups FILE                       List all backups for file
@@ -51,15 +51,20 @@ def print_help():
 fast_edit - AI file editing tool with line-number addressing
 COMMANDS (all support fast-* prefix, e.g. fast-write, fast-paste):
   show FILE START END
-    Show lines with line numbers (1-based, inclusive)
+    Show lines (1-based, inclusive) and the file's SHA-256
     Example: fe show myfile.py 10 20
+  replace FILE START END CONTENT [--expect-sha256 SHA256]
     Replace line range with new content
     Example: fe replace myfile.py 5 7 "new content\\n"
+  insert FILE LINE CONTENT [--expect-sha256 SHA256]
     Insert content after line (LINE=0 for prepend)
     Example: fe insert myfile.py 10 "import os\\n"
+  delete FILE START END [--expect-sha256 SHA256]
     Delete line range
     Example: fe delete myfile.py 15 20
+  batch [--stdin] [SPEC]
     Batch edit from JSON (multiple edits in one call)
+    Each file entry can include expect_sha256 from show.
     Example: fe fast-batch --stdin <<< '{"file":"a.py","edits":[...]}'
   paste FILE [--stdin] [--extract] [--base64]
     Save content from clipboard/stdin to file
@@ -75,7 +80,8 @@ COMMANDS (all support fast-* prefix, e.g. fast-write, fast-paste):
   check FILE [--checker NAME]
     Type check Python file (auto-detect: basedpyright/pyright/mypy)
     Example: fe check myfile.py
-    Save pasted content from OpenCode storage (for large pastes)
+  save-pasted [FILE | --list] [--session ID] [--msg-id ID] [--min-lines N] [--nth N] [--extract | --raw]
+    Save submitted user text from OpenCode history
     Example: fe save-pasted /tmp/file.py
   recover FILE [--session S] [--nth N] [--output F] [--list]
     Recover file content from OpenCode session storage
@@ -109,6 +115,15 @@ def get_arg(args, flag):
         return None
 
 
+def edit_expect_sha256(args):
+    """Read the optional checksum from arguments following the positionals."""
+    if not args:
+        return None
+    if len(args) == 2 and args[0] == "--expect-sha256":
+        return args[1]
+    raise ValueError("Expected --expect-sha256 followed by a SHA-256 checksum")
+
+
 def main():
     args = sys.argv[1:]
     
@@ -128,16 +143,22 @@ def main():
         elif cmd in ("replace", "fast-replace") and len(rest) >= 4:
             result = edit.replace(
                 rest[0], int(rest[1]), int(rest[2]), 
-                parse_content(rest[3])
+                parse_content(rest[3]), expect_sha256=edit_expect_sha256(rest[4:])
             )
         
         # Insert after line
         elif cmd in ("insert", "fast-insert") and len(rest) >= 3:
-            result = edit.insert(rest[0], int(rest[1]), parse_content(rest[2]))
+            result = edit.insert(
+                rest[0], int(rest[1]), parse_content(rest[2]),
+                expect_sha256=edit_expect_sha256(rest[3:]),
+            )
         
         # Delete lines
         elif cmd in ("delete", "fast-delete") and len(rest) >= 3:
-            result = edit.delete(rest[0], int(rest[1]), int(rest[2]))
+            result = edit.delete(
+                rest[0], int(rest[1]), int(rest[2]),
+                expect_sha256=edit_expect_sha256(rest[3:]),
+            )
         
         # Batch edit
         elif cmd in ("batch", "fast-batch"):
@@ -208,19 +229,22 @@ def main():
         
         # Save pasted content from OpenCode storage
         elif cmd in ("save-pasted", "fast-save-pasted") and rest:
-            filepath = [x for x in rest if not x.startswith("--")][0]
-            min_lines_str = get_arg(rest, "--min-lines")
-            min_lines = int(min_lines_str) if min_lines_str else 20
-            msg_id = get_arg(rest, "--msg-id")
-            nth_str = get_arg(rest, "--nth")
-            nth = int(nth_str) if nth_str else 1
-            result = pasted.save_pasted(
-                filepath,
-                min_lines=min_lines,
-                msg_id=msg_id,
-                extract="--extract" in rest,
-                nth=nth,
-            )
+            min_lines = int(get_arg(rest, "--min-lines") or 20)
+            session_id = get_arg(rest, "--session")
+            if "--list" in rest:
+                result = pasted.list_pasted(session_id=session_id, min_lines=min_lines)
+            else:
+                if rest[0].startswith("--"):
+                    raise ValueError("Usage: save-pasted FILE [--session ID] or save-pasted --list")
+                result = pasted.save_pasted(
+                    rest[0],
+                    min_lines=min_lines,
+                    msg_id=get_arg(rest, "--msg-id"),
+                    session_id=session_id,
+                    extract="--extract" in rest,
+                    nth=int(get_arg(rest, "--nth") or 1),
+                    raw="--raw" in rest,
+                )
 
         # Verify: compare with backup
         elif cmd in ("verify", "fast-verify") and rest:
@@ -298,7 +322,7 @@ def main():
                 'insert': 'FILE LINE CONTENT', 'delete': 'FILE START END',
                 'batch': '[--stdin] [SPEC]', 'paste': 'FILE [--stdin] [--extract] [--base64]',
                 'write': '[--stdin] [SPEC]', 'generate': '[--stdin] [SCRIPT] [-o FILE]',
-                'check': 'FILE [--checker NAME]', 'save-pasted': 'FILE [--min-lines N]',
+                'check': 'FILE [--checker NAME]', 'save-pasted': '[FILE | --list] [--session ID] [--msg-id ID] [--min-lines N]',
                 'verify': 'FILE [--context N]', 'restore': 'FILE', 'backups': 'FILE',
                 'verify-syntax': 'FILE', 'recover': 'FILE [--session S] [--nth N] [--output F] [--list]', 'outline': 'FILE [--format json|tree]', 'apply': '[--stdin] [SPEC] [--dry-run|--apply]',
                 'timer': 'start | stop <ID>',

@@ -11,6 +11,7 @@ import base64
 import time
 from datetime import datetime
 from core import write_file
+from edit import save_content
 
 
 def decode_content(content: str, encoding: str = None) -> str:
@@ -107,7 +108,7 @@ def paste(filepath, from_stdin=False, extract=False, encoding=None):
     if extract:
         content = extract_code_blocks(content)
     
-    write_file(filepath, content)
+    save_content(filepath, content)
     
     end_time = time.time()
     end_dt = datetime.now().isoformat()

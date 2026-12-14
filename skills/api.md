@@ -148,6 +148,8 @@
 
     ### show FILE START END
 
+预览返回全文件 sha256。replace、insert 和 delete 在参数末尾加 `--expect-sha256 SHA256` 校验版本。batch 在每个文件节点加 `expect_sha256`。
+
     预览行号范围内容（自动 clamp 到合法范围）。
 
     ```json
@@ -341,9 +343,9 @@
     }
     ```
 
-    ### save-pasted FILE [--min-lines N] [--msg-id ID] [--extract] [--nth N]
+    ### save-pasted [FILE | --list] [--session ID] [--msg-id ID] [--min-lines N] [--nth N] [--raw | --extract]
 
-    从 OpenCode 本地存储提取最近的大粘贴。
+    从 OpenCode 提取已发送的用户正文。--list 仅列元数据，--raw 原样保存。v2 消息的 part_id 可以为空。详见 [恢复指南](recover.md)。
 
     ```json
     {
